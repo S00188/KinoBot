@@ -136,6 +136,7 @@
       confirmTitle: "Tasdiqlash", confirmDeleteFilm: "Ushbu filmni o'chirishni tasdiqlaysizmi?",
       confirmDeleteGenre: "\"{name}\" janrini o'chirishni tasdiqlaysizmi?",
       cancelBtn: "Bekor qilish", deleteBtn: "O'chirish", saveBtn: "Saqlash",
+      savingBtn: "Saqlanmoqda...", uploadingBtn: "Rasm yuklanmoqda",
       toastFavAdded: "Sevimlilarga qo'shildi", toastFavRemoved: "Sevimlilardan olib tashlandi",
       toastError: "Xatolik yuz berdi. Qayta urinib ko'ring.",
       toastSaved: "Saqlanib qoldi", toastDeleted: "O'chirildi",
@@ -308,6 +309,7 @@
       confirmTitle: "Confirm", confirmDeleteFilm: "Delete this movie?",
       confirmDeleteGenre: 'Delete genre "{name}"?',
       cancelBtn: "Cancel", deleteBtn: "Delete", saveBtn: "Save",
+      savingBtn: "Saving...", uploadingBtn: "Uploading image",
       toastFavAdded: "Added to favorites", toastFavRemoved: "Removed from favorites",
       toastError: "Something went wrong. Try again.",
       toastSaved: "Saved", toastDeleted: "Deleted",
@@ -480,6 +482,7 @@
       confirmTitle: "Подтверждение", confirmDeleteFilm: "Удалить этот фильм?",
       confirmDeleteGenre: 'Удалить жанр "{name}"?',
       cancelBtn: "Отмена", deleteBtn: "Удалить", saveBtn: "Сохранить",
+      savingBtn: "Сохранение...", uploadingBtn: "Загрузка изображения",
       toastFavAdded: "Добавлено в избранное", toastFavRemoved: "Удалено из избранного",
       toastError: "Произошла ошибка. Попробуйте ещё раз.",
       toastSaved: "Сохранено", toastDeleted: "Удалено",
@@ -1657,7 +1660,7 @@
     }
     state.adminAuthed = true;
     state.adminStats = stats.data;
-    addBtn.hidden = state.adminTab !== "films";
+    addBtn.hidden = true;
     pwBtn.hidden = false;
     bannerBtn.hidden = false;
 
@@ -1931,14 +1934,6 @@
       `<button class="admin-filter-chip ${filter === key ? "active" : ""}" data-film-filter="${key}">${label}</button>`;
 
     pane.innerHTML = `
-      <div class="admin-user-toolbar">
-        <div class="admin-filter-chips">
-          ${chip("ALL", t("adminStatusAll"))}
-          ${chip("ACTIVE", t("adminStatusActive"))}
-          ${chip("INACTIVE", t("adminStatusInactive"))}
-          ${chip("HIDDEN", t("adminStatusHidden"))}
-        </div>
-      </div>
       <div class="admin-film-list">
         ${movies.map((m) => `
           <div class="admin-film-row" data-id="${esc(m.id)}">
@@ -1951,7 +1946,6 @@
               <span class="user-status-badge ${m.status === "active" ? "" : "blocked"}"><span class="dot"></span>${esc(adminFilmStatusLabel(m))}</span>
             </div>
             <div class="admin-actions">
-              <button data-admin-video="${esc(m.id)}" aria-label="${t("videoManageTitle")}">${icon("play", 15)}</button>
               <button data-admin-edit="${esc(m.id)}" aria-label="${t("edit")}">${icon("edit", 15)}</button>
               <button data-admin-delete="${esc(m.id)}" aria-label="${t("delete")}">${icon("trash", 15)}</button>
             </div>
@@ -2291,6 +2285,37 @@
     return `chek-${who}-${payment.id || ""}.${ext}`;
   }
 
+  // Chek rasmini yuklab olish — Telegram Mini App WebView'ida
+  // <a download href="data:..."> ko'p hollarda ishlamaydi, shuning uchun
+  // data URL'ni Blob'ga aylantirib, blob URL orqali yuklaymiz.
+  function downloadCheckImage(dataUrl, filename) {
+    try {
+      const parts = dataUrl.split(",");
+      const mimeMatch = /^data:(.*?);base64/.exec(parts[0]);
+      const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+      const binary = atob(parts[1]);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes], { type: mime });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename || "chek.jpg";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+    } catch (e) {
+      // Blob usuli ham ishlamasa (ba'zi Telegram WebView versiyalarida),
+      // rasmni yangi oynada ochamiz — foydalanuvchi qo'lda saqlab olishi mumkin.
+      if (tg && tg.openLink) {
+        tg.openLink(dataUrl);
+      } else {
+        window.open(dataUrl, "_blank");
+      }
+    }
+  }
+
   // To'lov detali (chek rasmi) modalda ko'rsatiladi.
   async function paymentDetailModal(paymentId) {
     const res = await KinoBotApi.adminPaymentDetail(state.adminKey, paymentId);
@@ -2311,7 +2336,7 @@
       </div>
       ${p.checkImageData ? `
         <img src="${esc(p.checkImageData)}" alt="" class="payment-check-img">
-        <a class="btn-secondary full" href="${esc(p.checkImageData)}" download="${esc(checkImageFilename(p))}" style="margin-top:10px;">${icon("download", 16)} ${t("paymentDownloadCheck")}</a>
+        <button type="button" class="btn-secondary full" data-download-check="${esc(p.id)}" data-check-image="${esc(p.checkImageData)}" data-check-filename="${esc(checkImageFilename(p))}" style="margin-top:10px;">${icon("download", 16)} ${t("paymentDownloadCheck")}</button>
       ` : `<p class="search-empty">${t("paymentNoCheck")}</p>`}`;
     const footer = p.status === "pending" ? `
       <button class="btn-danger" data-payment-reject="${esc(p.id)}">${t("paymentReject")}</button>
@@ -2572,12 +2597,15 @@
       };
       if (!data.title || !data.year) { toast(t("toastError")); return; }
       const saveBtn = document.getElementById("mf_save");
+      const originalBtnText = saveBtn.textContent;
       saveBtn.disabled = true;
+      saveBtn.textContent = t("savingBtn");
       const res = movie
         ? await KinoBotApi.adminUpdateMovie(state.adminKey, movie.id, data)
         : await KinoBotApi.adminCreateMovie(state.adminKey, data);
-      saveBtn.disabled = false;
       if (!res.ok) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = originalBtnText;
         toast(res.error && res.error.message ? res.error.message : t("toastError"));
         return;
       }
@@ -2590,7 +2618,9 @@
           r.readAsDataURL(posterFile);
         });
         if (dataUrl) {
-          const pr = await KinoBotApi.adminUploadPoster(state.adminKey, id, dataUrl);
+          const pr = await KinoBotApi.adminUploadPosterWithProgress(state.adminKey, id, dataUrl, (pct) => {
+            saveBtn.textContent = `${t("uploadingBtn")}... ${pct}%`;
+          });
           if (!pr.ok) {
             toast(pr.error && pr.error.message ? pr.error.message : t("toastError"));
           }
@@ -2598,6 +2628,7 @@
       } else if (removePoster && id != null) {
         await KinoBotApi.adminDeletePoster(state.adminKey, id);
       }
+      saveBtn.textContent = originalBtnText;
       await refreshMovies();
       if (!isEdit) {
         // Yangi film birinchi marta yaratilganda video hali yo'q — foydalanuvchi
@@ -2747,8 +2778,8 @@
       <div class="film-form-simple">
         <div class="form-grid">
           <div class="span2" style="display:flex; gap:8px;">
-            <button type="button" class="admin-subtab ${type === "movie" ? "active" : ""}" style="flex:1;" data-btype="movie">${icon("film", 14)} ${t("bannerTypeMovie")}</button>
-            <button type="button" class="admin-subtab ${type === "ad" ? "active" : ""}" style="flex:1;" data-btype="ad">${icon("megaphone", 14)} ${t("bannerTypeAd")}</button>
+            <button type="button" class="admin-subtab ${type === "movie" ? "active" : ""}" style="flex:1; display:none;" data-btype="movie" hidden>${icon("film", 14)} ${t("bannerTypeMovie")}</button>
+            <button type="button" class="admin-subtab active" style="flex:1;" data-btype="ad">${icon("megaphone", 14)} ${t("bannerTypeAd")}</button>
           </div>
 
           <label class="span2 bf-movie-only">${t("bannerMoviePick")}
@@ -2787,7 +2818,8 @@
     openFsModal(fsModalShell(t("bannerModalTitle"), body, footer));
 
     // Turga qarab maydonlarni ko'rsatish/yashirish
-    let currentType = type;
+    // "Film" turi tugmasi yashirilgani uchun banner doim "Reklama" rejimida ochiladi.
+    let currentType = "ad";
     const typeBtns = document.querySelectorAll("[data-btype]");
     const toggleFields = (isAd) => {
       document.querySelectorAll(".bf-movie-only").forEach((el) => { el.style.display = isAd ? "none" : ""; });
@@ -2801,7 +2833,7 @@
         toggleFields(currentType === "ad");
       });
     });
-    toggleFields(type === "ad");
+    toggleFields(true);
 
     // Rasm tanlash
     const fileInput = document.getElementById("bf_imageFile");
@@ -3605,6 +3637,14 @@
     const paymentViewBtn = e.target.closest("[data-payment-view]");
     if (paymentViewBtn) {
       paymentDetailModal(paymentViewBtn.dataset.paymentView);
+      return;
+    }
+
+    // -- Admin: chek rasmini yuklab olish (Telegram WebView'da data-URL + <a download>
+    // ishlamasligi mumkin, shuning uchun Blob orqali yuklaymiz)
+    const downloadCheckBtn = e.target.closest("[data-download-check]");
+    if (downloadCheckBtn) {
+      downloadCheckImage(downloadCheckBtn.dataset.checkImage, downloadCheckBtn.dataset.checkFilename);
       return;
     }
 
