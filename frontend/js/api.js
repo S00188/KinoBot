@@ -59,7 +59,7 @@
     return "";
   }
 
-  async function request(method, path, body, { adminKey, retries = 1 } = {}) {
+  async function request(method, path, body, { adminKey, retries = 1, timeoutMs = 20000 } = {}) {
     // Hisob bloklangan — keyingi barcha API chaqiruvlari to'xtatiladi.
     if (blocked) {
       return {
@@ -78,17 +78,29 @@
     // Dev mode'da userId query parametr orqali uzatiladi (CORS header ro'yxatida emas).
     const qs = devId && !initData ? `?userId=${encodeURIComponent(devId)}` : "";
 
+    // So'rov muddati — server javob bermasa (tarmoq uzilishi, backend osilib
+    // qolishi va h.k.) so'rov cheksiz kutmasin, belgilangan vaqtdan keyin
+    // aniq xato bilan qaytadi va foydalanuvchi qayta urinishi mumkin bo'ladi.
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
     let res;
     try {
       res = await fetch(resolveBase() + path + qs, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller ? controller.signal : undefined,
       });
     } catch (err) {
+      if (timer) clearTimeout(timer);
+      if (err && err.name === "AbortError") {
+        return { ok: false, error: { code: "TIMEOUT", message: "Server javob bermadi, vaqt tugadi" } };
+      }
       // Tarmoq/backend mavjud emas — aniq xato formatida qaytaramiz
       return { ok: false, error: { code: "NETWORK_ERROR", message: "Serverga ulanib bo'lmadi" } };
     }
+    if (timer) clearTimeout(timer);
 
     let json = null;
     try {
@@ -109,15 +121,15 @@
       markBlocked();
     }
 
-    // Retry logic: tarmoq xatosi (NETWORK_ERROR) yoki 5xx server xatosi bo'lsa
-    // 1 marta qayta urinish (2s kutib)
+    // Retry logic: tarmoq xatosi (NETWORK_ERROR/TIMEOUT) yoki 5xx server xatosi
+    // bo'lsa 1 marta qayta urinish (2s kutib)
     if (retries > 0) {
-      const isNetworkError = json.error?.code === "NETWORK_ERROR";
+      const isNetworkError = json.error?.code === "NETWORK_ERROR" || json.error?.code === "TIMEOUT";
       const isServerError = res.status >= 500 && res.status < 600;
       if (isNetworkError || isServerError) {
         console.warn(`[API] Retry ${method} ${path} (${retries} left) — ${isNetworkError ? "network" : "server"} error`);
         await new Promise((r) => setTimeout(r, 2000));
-        return request(method, path, body, { adminKey, retries: retries - 1 });
+        return request(method, path, body, { adminKey, retries: retries - 1, timeoutMs });
       }
     }
 
@@ -138,6 +150,50 @@
 
   function del(path, opts) {
     return request("DELETE", path, undefined, opts);
+  }
+
+  // Progress bilan yuklash (masalan poster rasmi) — oddiy fetch upload foizini
+  // bermaydi, shuning uchun katta/sekin ma'lumotlar uchun XMLHttpRequest
+  // ishlatamiz va onProgress(percent) orqali foizni tashqariga chiqaramiz.
+  function postWithProgress(path, body, { adminKey, timeoutMs = 60000 } = {}, onProgress) {
+    return new Promise((resolve) => {
+      if (blocked) {
+        resolve({ ok: false, error: { code: "USER_BLOCKED", message: "Hisobingiz bloklangan" } });
+        return;
+      }
+      const initData = getInitData();
+      const devId = getDevUserId();
+      const qs = devId && !initData ? `?userId=${encodeURIComponent(devId)}` : "";
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", resolveBase() + path + qs, true);
+      xhr.setRequestHeader("Content-Type", "application/json");
+      if (initData) xhr.setRequestHeader("X-Telegram-Init-Data", initData);
+      if (adminKey) xhr.setRequestHeader("X-Admin-Key", adminKey);
+      xhr.timeout = timeoutMs;
+
+      xhr.upload.onprogress = (e) => {
+        if (onProgress && e.lengthComputable) {
+          onProgress(Math.round((e.loaded / e.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        let json = null;
+        try { json = JSON.parse(xhr.responseText); } catch {}
+        if (!json || typeof json.ok !== "boolean") {
+          resolve({ ok: false, error: { code: "BAD_RESPONSE", message: `Server javobi noto'g'ri (HTTP ${xhr.status})` } });
+          return;
+        }
+        if (!json.ok && json.error && json.error.code === "FORBIDDEN") markBlocked();
+        resolve(json);
+      };
+      xhr.ontimeout = () => resolve({ ok: false, error: { code: "TIMEOUT", message: "Server javob bermadi, vaqt tugadi" } });
+      xhr.onerror = () => resolve({ ok: false, error: { code: "NETWORK_ERROR", message: "Serverga ulanib bo'lmadi" } });
+      try {
+        xhr.send(JSON.stringify(body));
+      } catch (e) {
+        resolve({ ok: false, error: { code: "NETWORK_ERROR", message: "Serverga ulanib bo'lmadi" } });
+      }
+    });
   }
 
   const api = {
@@ -475,6 +531,12 @@
     // Admin: film posterini yuklash (base64 data URL).
     adminUploadPoster(key, id, data) {
       return post(`/admin/movies/${encodeURIComponent(id)}/poster`, { data }, { adminKey: key });
+    },
+
+    // Admin: film posterini progress (%) bilan yuklash — katta rasm/sekin
+    // tarmoqda foydalanuvchiga necha foiz yuklanganini ko'rsatish uchun.
+    adminUploadPosterWithProgress(key, id, data, onProgress) {
+      return postWithProgress(`/admin/movies/${encodeURIComponent(id)}/poster`, { data }, { adminKey: key }, onProgress);
     },
 
     // Admin: film posterini o'chirish.
